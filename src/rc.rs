@@ -495,7 +495,8 @@ impl<T: Clone> Rc<T> {
     fn optimized_clone(&self) -> Rc<T> {
         let mut buffer: Box<MaybeUninit<RcInner<T>>> = Box::new(MaybeUninit::uninit());
         let ptr = unsafe {
-            (&mut (*buffer.as_mut_ptr()).data as *mut T).write(T::clone(self));
+            // `data` is the first field of the repr(C) RcInner, so we can write it without forming a reference.
+            buffer.as_mut_ptr().cast::<T>().write(T::clone(self));
             (*buffer.as_mut_ptr()).counter = Cell::new(1);
             NonNull::new_unchecked(Box::leak(buffer) as *mut _ as *mut RcInner<T>)
         };

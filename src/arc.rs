@@ -588,7 +588,11 @@ impl<T: Clone> Arc<T> {
     fn optimized_clone(&self) -> Arc<T> {
         let mut buffer: Box<MaybeUninit<ArcInner<T>>> = Box::new(MaybeUninit::uninit());
         let ptr = unsafe {
-            (*buffer.as_ptr()).data.get().write(T::clone(self));
+            // `data` is the first field of the repr(C) ArcInner, so we can write it without forming a reference.
+            buffer
+                .as_mut_ptr()
+                .cast::<UnsafeCell<T>>()
+                .write(UnsafeCell::new(T::clone(self)));
             (*buffer.as_mut_ptr()).counter = AtomicCounter::new(1);
             NonNull::new_unchecked(Box::leak(buffer) as *mut _ as *mut ArcInner<T>)
         };
