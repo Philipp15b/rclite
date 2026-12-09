@@ -1,22 +1,24 @@
 use crate::ucount;
 use alloc::boxed::Box;
-use branches::{assume, unlikely};
 use core::{
     cell::Cell,
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem::{self, forget, MaybeUninit},
+    num::NonZero,
     ops::Deref,
     pin::Pin,
     ptr::NonNull,
 };
 
+type NonZeroCount = NonZero<ucount>;
+
 #[repr(C)]
 struct RcInner<T> {
     // as_ptr and from_raw rely on data being the first field.
     data: T,
-    counter: Cell<ucount>,
+    counter: Cell<NonZeroCount>,
 }
 
 /// [`Rc<T>`] is a reference-counting pointer for single-threaded use, for
@@ -44,7 +46,7 @@ impl<T> Rc<T> {
     pub fn new(data: T) -> Rc<T> {
         let inner = Box::new(RcInner {
             data,
-            counter: Cell::new(1),
+            counter: Cell::new(NonZeroCount::MIN),
         });
         Rc {
             ptr: Box::into_non_null(inner),
@@ -169,7 +171,7 @@ impl<T> Rc<T> {
     #[inline]
     #[must_use]
     pub fn strong_count(&self) -> usize {
-        self.inner().counter.get() as usize
+        self.inner().counter.get().get() as usize
     }
 
     /// Compares if two [`Rc<T>`]s reference the same allocation, similar to
@@ -214,7 +216,7 @@ impl<T> Rc<T> {
     /// ```
     #[inline]
     fn is_unique(&self) -> bool {
-        self.inner().counter.get() == 1
+        self.inner().counter.get() == NonZeroCount::MIN
     }
 
     /// Returns a mutable reference to the inner value of an Rc, but only if
@@ -487,7 +489,7 @@ impl<T: Clone> Rc<T> {
             buffer,
             RcInner {
                 data: T::clone(self),
-                counter: Cell::new(1),
+                counter: Cell::new(NonZeroCount::MIN),
             },
         );
         Rc {
@@ -562,13 +564,11 @@ impl<T> Clone for Rc<T> {
     #[inline]
     fn clone(&self) -> Self {
         let counter = &self.inner().counter;
-        let value = counter.get();
-        unsafe { assume(value != 0) };
-        let value = value.wrapping_add(1);
-        // SAFETY: counter is ensured to be used in single threaded environment only
-        if unlikely(value == 0) {
-            panic!("reference counter overflow");
-        }
+        let value = counter
+            .get()
+            .checked_add(1)
+            .expect("reference counter overflow");
+        // Only this thread can change the counter between the overflow check and the write.
         counter.set(value);
         Self {
             ptr: self.ptr,
@@ -581,12 +581,7 @@ impl<T> Drop for Rc<T> {
     #[inline]
     fn drop(&mut self) {
         let counter = &self.inner().counter;
-        let value = counter.get();
-        unsafe {
-            assume(value != 0);
-        }
-        if value != 1 {
-            let value = value.wrapping_sub(1);
+        if let Some(value) = NonZeroCount::new(counter.get().get() - 1) {
             counter.set(value);
         } else {
             unsafe { self.drop_slow() };

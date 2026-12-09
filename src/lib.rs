@@ -35,13 +35,10 @@
 //!
 //! - It does not provide weak references
 //! - It does not support data as DSTs
-//! - With RcLite in 64-bit systems, you only can have `4,294,967,296 - 256`
-//!   live references to an object which requires about 32GBs of ram for holding
-//!   all these references to this single object location. if you need to have
-//!   `18,446,744,073,709,551,616` live references to an object, use the
-//!   standard library. In other systems with smaller pointer sizes like 32-bit,
-//!   you will have `usize::MAX` live references limitation that is the same as
-//!   the standard library.
+//! - With RcLite on 64-bit systems, you can have up to `4,294,967,295` live references to an object.
+//!   Holding all these references takes about 32 GiB of RAM.
+//!   If you need more live references to a single object on a 64-bit system, use the standard library.
+//!   On systems with smaller pointer sizes, the limit is `usize::MAX` with the default features.
 //!
 //! ## Comparison
 //!
