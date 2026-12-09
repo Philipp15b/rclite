@@ -1,7 +1,6 @@
 use crate::AtomicCounter;
-use alloc::{alloc::dealloc, boxed::Box};
+use alloc::boxed::Box;
 use core::{
-    alloc::Layout,
     cell::UnsafeCell,
     fmt,
     hash::{Hash, Hasher},
@@ -259,13 +258,7 @@ impl<T> Arc<T> {
         if this.is_unique() {
             // SAFETY: there is only one reference to Arc it's safe to move out value of T
             // from Arc and destroy the container
-            unsafe {
-                let inner = Box::from_raw(this.ptr.as_ptr());
-                core::mem::forget(this);
-                let val = core::ptr::read(inner.data.get());
-                core::mem::forget(inner.data);
-                Ok(val)
-            }
+            Ok(unsafe { Arc::unwrap_last(core::mem::ManuallyDrop::new(this)) })
         } else {
             Err(this)
         }
@@ -383,7 +376,7 @@ impl<T> Arc<T> {
     // this section as inline(never) and leave it to the compiler's discretion to
     // decide if inlining the function is cheap and necessary.
     unsafe fn drop_slow(&mut self) {
-        let _ = Box::from_raw(self.ptr.as_ptr());
+        drop(unsafe { Box::from_non_null(self.ptr) });
     }
 
     /// Returns the inner value of the `Arc` if it's the only strong reference.
@@ -424,14 +417,19 @@ impl<T> Arc<T> {
 
         inner.counter.load(Ordering::Acquire);
 
-        Some(unsafe {
-            // Move data out of ArcInner
-            let value = core::ptr::read(inner.data.get());
-            // Deallocate the pointer of ArcInner but avoid running Drop of data, as data is
-            // semantically moved.
-            dealloc(this.ptr.as_ptr() as *mut u8, Layout::new::<ArcInner<T>>());
-            value
-        })
+        // SAFETY: We released the last reference and acquired the preceding releases.
+        Some(unsafe { Arc::unwrap_last(this) })
+    }
+
+    /// Moves the data out of `ArcInner` and deallocates the container without dropping the returned value.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own the allocation exclusively and have synchronized with any previous owners.
+    unsafe fn unwrap_last(this: mem::ManuallyDrop<Self>) -> T {
+        // SAFETY: The last owner transfers the original allocation back to a Box.
+        let inner = unsafe { Box::from_non_null(this.ptr) };
+        inner.data.into_inner()
     }
 
     /// Constructs a new `Arc<MaybeUninit<T>>` with uninitialized contents.

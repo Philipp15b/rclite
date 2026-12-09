@@ -61,13 +61,6 @@ impl<T> Rc<T> {
         unsafe { self.ptr.as_ref() }
     }
 
-    #[inline]
-    fn inner_mut(&mut self) -> &mut RcInner<T> {
-        // SAFETY: inner is protected by counter, it will not get released unless drop
-        // of the last owner get called.
-        unsafe { self.ptr.as_mut() }
-    }
-
     /// Constructs a new `Pin<Rc<T>>`. If `T` does not implement `Unpin`, then
     /// `value` will be pinned in memory and unable to be moved.
     #[inline]
@@ -239,7 +232,7 @@ impl<T> Rc<T> {
         if this.is_unique() {
             // SAFETY: there is only one reference to Rc it's safe to make a mutable
             // reference
-            Some(&mut this.inner_mut().data)
+            unsafe { Some(Rc::get_mut_unchecked(this)) }
         } else {
             None
         }
@@ -283,7 +276,8 @@ impl<T> Rc<T> {
     /// [`get_mut`]: Rc::get_mut
     #[inline]
     pub unsafe fn get_mut_unchecked(this: &mut Self) -> &mut T {
-        &mut this.inner_mut().data
+        // SAFETY: the caller guarantees that there are no other references to the inner value.
+        unsafe { &mut (*this.ptr.as_ptr()).data }
     }
 
     /// If there's only one strong reference, returns the inner value. If not,
@@ -304,14 +298,10 @@ impl<T> Rc<T> {
     #[inline]
     pub fn try_unwrap(this: Self) -> Result<T, Self> {
         if this.is_unique() {
-            // SAFETY: there is only one reference to Rc it's safe to move out value of T
-            // from Rc and destroy the container
-            unsafe {
-                let inner = Box::from_raw(this.ptr.as_ptr());
-                core::mem::forget(this);
-                let val = inner.data;
-                Ok(val)
-            }
+            let this = mem::ManuallyDrop::new(this);
+            // SAFETY: There is only one reference to the allocation, so we can take back the box and move out its value.
+            let inner = unsafe { Box::from_non_null(this.ptr) };
+            Ok(inner.data)
         } else {
             Err(this)
         }
@@ -323,7 +313,7 @@ impl<T> Rc<T> {
     // this section as inline(never) and leave it to the compiler's discretion to
     // decide if inlining the function is cheap and necessary.
     unsafe fn drop_slow(&mut self) {
-        let _ = Box::from_raw(self.ptr.as_ptr());
+        drop(unsafe { Box::from_non_null(self.ptr) });
     }
 
     /// Extracts and returns the inner value from an `Rc` if it has exactly one
