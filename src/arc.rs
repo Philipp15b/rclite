@@ -28,6 +28,7 @@ const BARRIER: ucount = 64;
 
 #[repr(C)]
 struct ArcInner<T> {
+    // as_ptr and from_raw rely on data being the first field.
     data: UnsafeCell<T>,
     counter: AtomicCounter,
 }
@@ -116,8 +117,7 @@ impl<T> Arc<T> {
             counter: AtomicCounter::new(1),
         });
         Arc {
-            // Safety: box is always not null
-            ptr: unsafe { NonNull::new_unchecked(Box::leak(inner)) },
+            ptr: Box::into_non_null(inner),
             phantom: PhantomData,
         }
     }
@@ -148,7 +148,6 @@ impl<T> Arc<T> {
     #[inline]
     #[must_use]
     pub fn as_ptr(&self) -> *const T {
-        // SAFETY: ptr is valid, as self is a valid instance of [`Arc<T>`]
         self.ptr.as_ptr() as *const T
     }
 
@@ -202,9 +201,8 @@ impl<T> Arc<T> {
     /// ```
     #[inline]
     pub unsafe fn from_raw(ptr: *const T) -> Self {
-        // SAFETY: ptr offset is same as ArcInner struct offset no recalculation of
-        // offset is required
         Arc {
+            // SAFETY: The caller supplies a non-null pointer obtained from Arc::into_raw.
             ptr: NonNull::new_unchecked(ptr as *mut ArcInner<T>),
             phantom: PhantomData,
         }
@@ -477,14 +475,7 @@ impl<T> Arc<T> {
     /// * [`Arc::assume_init`]: Converts `Arc<MaybeUninit<T>>` to `Arc<T>` after initialization.
     /// * [`Arc::new`]: Constructs a new `Arc<T>` with initialized contents.
     pub fn new_uninit() -> Arc<mem::MaybeUninit<T>> {
-        let inner = Box::new(ArcInner {
-            data: UnsafeCell::new(MaybeUninit::uninit()),
-            counter: AtomicCounter::new(1),
-        });
-        Arc {
-            ptr: unsafe { NonNull::new_unchecked(Box::leak(inner)) },
-            phantom: PhantomData,
-        }
+        Arc::new(MaybeUninit::uninit())
     }
 }
 
@@ -524,10 +515,10 @@ impl<T> Arc<MaybeUninit<T>> {
     /// * [`MaybeUninit::assume_init`]: The underlying method for assuming initialization.
     ///
     pub unsafe fn assume_init(self) -> Arc<T> {
-        let ptr = self.ptr.as_ptr();
+        let ptr = self.ptr.cast();
         forget(self);
         Arc {
-            ptr: NonNull::new_unchecked(ptr as *mut ArcInner<T>),
+            ptr,
             phantom: PhantomData,
         }
     }
@@ -576,8 +567,7 @@ impl<T: Clone> Arc<T> {
     ///
     /// # Returns
     ///
-    /// A new Arc<T> object that shares the same data as the original Arc<T>
-    /// object in a new memory location.
+    /// A new `Arc<T>` object containing a clone of the original data in a new memory location.
     ///
     /// # Performance Considerations
     ///
@@ -586,14 +576,16 @@ impl<T: Clone> Arc<T> {
     /// memory copy operations.
     #[inline]
     fn optimized_clone(&self) -> Arc<T> {
-        let mut buffer: Box<MaybeUninit<ArcInner<T>>> = Box::new(MaybeUninit::uninit());
-        let ptr = unsafe {
-            (*buffer.as_ptr()).data.get().write(T::clone(self));
-            (*buffer.as_mut_ptr()).counter = AtomicCounter::new(1);
-            NonNull::new_unchecked(Box::leak(buffer) as *mut _ as *mut ArcInner<T>)
-        };
+        let buffer = Box::new_uninit();
+        let inner = Box::write(
+            buffer,
+            ArcInner {
+                data: UnsafeCell::new(T::clone(self)),
+                counter: AtomicCounter::new(1),
+            },
+        );
         Arc {
-            ptr,
+            ptr: Box::into_non_null(inner),
             phantom: PhantomData,
         }
     }

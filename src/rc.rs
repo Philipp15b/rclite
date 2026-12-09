@@ -14,6 +14,7 @@ use core::{
 
 #[repr(C)]
 struct RcInner<T> {
+    // as_ptr and from_raw rely on data being the first field.
     data: T,
     counter: Cell<ucount>,
 }
@@ -41,14 +42,12 @@ impl<T> Rc<T> {
     /// ```
     #[inline]
     pub fn new(data: T) -> Rc<T> {
+        let inner = Box::new(RcInner {
+            data,
+            counter: Cell::new(1),
+        });
         Rc {
-            // Safety: box is always not null
-            ptr: unsafe {
-                NonNull::new_unchecked(Box::leak(Box::new(RcInner {
-                    data,
-                    counter: Cell::new(1),
-                })))
-            },
+            ptr: Box::into_non_null(inner),
             phantom: PhantomData,
         }
     }
@@ -93,7 +92,6 @@ impl<T> Rc<T> {
     #[inline]
     #[must_use]
     pub fn as_ptr(&self) -> *const T {
-        // SAFETY: ptr is valid, as self is a valid instance of [`Rc<T>`]
         self.ptr.as_ptr() as *const T
     }
 
@@ -147,9 +145,8 @@ impl<T> Rc<T> {
     /// ```
     #[inline]
     pub unsafe fn from_raw(ptr: *const T) -> Self {
-        // SAFETY: ptr offset is same as RcInner struct offset no recalculation of
-        // offset is required
         Rc {
+            // SAFETY: The caller supplies a non-null pointer obtained from Rc::into_raw.
             ptr: NonNull::new_unchecked(ptr as *mut RcInner<T>),
             phantom: PhantomData,
         }
@@ -387,14 +384,7 @@ impl<T> Rc<T> {
     /// * [`Rc::assume_init`]: Converts `Rc<MaybeUninit<T>>` to `Rc<T>` after initialization.
     /// * [`Rc::new`]: Constructs a new `Rc<T>` with initialized contents.
     pub fn new_uninit() -> Rc<mem::MaybeUninit<T>> {
-        let inner = Box::new(RcInner {
-            data: MaybeUninit::uninit(),
-            counter: Cell::new(1),
-        });
-        Rc {
-            ptr: unsafe { NonNull::new_unchecked(Box::leak(inner)) },
-            phantom: PhantomData,
-        }
+        Rc::new(MaybeUninit::uninit())
     }
 }
 
@@ -434,10 +424,10 @@ impl<T> Rc<MaybeUninit<T>> {
     /// * [`MaybeUninit::assume_init`]: The underlying method for assuming initialization.
     ///
     pub unsafe fn assume_init(self) -> Rc<T> {
-        let ptr = self.ptr.as_ptr();
+        let ptr = self.ptr.cast();
         forget(self);
         Rc {
-            ptr: NonNull::new_unchecked(ptr as *mut RcInner<T>),
+            ptr,
             phantom: PhantomData,
         }
     }
@@ -484,8 +474,7 @@ impl<T: Clone> Rc<T> {
     ///
     /// # Returns
     ///
-    /// A new Rc<T> object that shares the same data as the original Rc<T>
-    /// object in a new memory location.
+    /// A new `Rc<T>` object containing a clone of the original data in a new memory location.
     ///
     /// # Performance Considerations
     ///
@@ -493,14 +482,16 @@ impl<T: Clone> Rc<T> {
     /// function can potentially improve performance by avoiding unnecessary
     /// memory copy operations.
     fn optimized_clone(&self) -> Rc<T> {
-        let mut buffer: Box<MaybeUninit<RcInner<T>>> = Box::new(MaybeUninit::uninit());
-        let ptr = unsafe {
-            (&mut (*buffer.as_mut_ptr()).data as *mut T).write(T::clone(self));
-            (*buffer.as_mut_ptr()).counter = Cell::new(1);
-            NonNull::new_unchecked(Box::leak(buffer) as *mut _ as *mut RcInner<T>)
-        };
+        let buffer = Box::new_uninit();
+        let inner = Box::write(
+            buffer,
+            RcInner {
+                data: T::clone(self),
+                counter: Cell::new(1),
+            },
+        );
         Rc {
-            ptr,
+            ptr: Box::into_non_null(inner),
             phantom: PhantomData,
         }
     }
