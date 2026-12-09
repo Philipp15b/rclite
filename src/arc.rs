@@ -14,18 +14,6 @@ use core::{
     sync::atomic::{fence, Ordering},
 };
 
-// The barrier prevents the counter value from overflowing, ensuring that
-// dropping an [`Arc<T>`] won't cause an incorrect drop of the `ArcInner` and a
-// dangling pointer for other references. The barrier allows enough space
-// between overflows based on the max possible number of CPU cores in the
-// system, making it impossible for an [`Arc<T>`] counter to actually overflow
-// to 1, no matter how many concurrent overflows occur. so if after panic thread
-// unwinds, other threads can safely continue using their own Arc references.
-#[cfg(target_pointer_width = "64")]
-const BARRIER: ucount = 512;
-#[cfg(target_pointer_width = "32")]
-const BARRIER: ucount = 64;
-
 #[repr(C)]
 struct ArcInner<T> {
     data: UnsafeCell<T>,
@@ -664,24 +652,27 @@ impl<T> From<T> for Arc<T> {
     }
 }
 
-#[inline(never)]
-fn drop_arc_and_panic_no_inline<T>(ptr: NonNull<ArcInner<T>>) {
-    drop(Arc {
-        ptr,
-        phantom: PhantomData,
-    });
-    panic!("reference counter overflow");
+// The loop can compile to a few instructions around AArch64 LSE `cas` or x86-64 `lock cmpxchg`.
+#[inline]
+fn try_increment(counter: &AtomicCounter) -> bool {
+    let mut count = counter.load(Ordering::Relaxed);
+    while count != ucount::MAX {
+        match counter.compare_exchange_weak(count, count + 1, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return true,
+            Err(current) => count = current,
+        }
+    }
+    false
 }
 
 impl<T> Clone for Arc<T> {
     #[inline]
     fn clone(&self) -> Self {
-        let count = self.inner().counter.fetch_add(1, Ordering::Relaxed);
-        if unlikely(count >= ucount::MAX - BARRIER) {
-            // turn back the counter to its initial state as this function will not return a
-            // valid [`Arc<T>`]. It uses `drop_arc_and_panic_no_inline` to drop value to
-            // reduce overhead of clone inlining in user code.
-            drop_arc_and_panic_no_inline(self.ptr);
+        // If the counter wraps around, dropping an Arc could drop the ArcInner while other threads still have references to it.
+        // Leave the counter unchanged on overflow so those threads can keep using their references after the panic.
+        if unlikely(!try_increment(&self.inner().counter)) {
+            panic!("reference counter overflow");
         }
         Self {
             ptr: self.ptr,
@@ -822,3 +813,21 @@ impl<T> AsRef<T> for Arc<T> {
 }
 
 impl<T> Unpin for Arc<T> {}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::{try_increment, AtomicCounter, Ordering};
+    use crate::ucount;
+
+    #[test]
+    fn only_one_increment_can_reach_the_limit() {
+        let counter = std::sync::Arc::new(AtomicCounter::new(ucount::MAX - 1));
+        let other_counter = counter.clone();
+        let other = std::thread::spawn(move || try_increment(&other_counter));
+        let here = try_increment(&counter);
+        assert_ne!(here, other.join().unwrap());
+        assert_eq!(counter.load(Ordering::Relaxed), ucount::MAX);
+    }
+}
